@@ -110,6 +110,19 @@ void mac_utils_start_headless_eventloop() {
 void mac_utils_exit_headless_eventloop() {
   dispatch_async(dispatch_get_main_queue(), ^(void) {
     [NSApp stop:nil];
+
+    // Post a dummy event so that the run loop is woken up and actually stops.
+    NSEvent *event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                        location:NSMakePoint(0, 0)
+                                   modifierFlags:0
+                                       timestamp:0
+                                    windowNumber:0
+                                         context:nil
+                                         subtype:0
+                                           data1:0
+                                           data2:0];
+    [NSApp postEvent:event atStart:YES];
+
     [NSApp abortModal];
   });
 }

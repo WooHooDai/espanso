@@ -54,9 +54,29 @@ pub fn show_already_running_warning() -> Result<()> {
     let mut command = Command::new(espanso_exe_path.to_string_lossy().to_string());
     command.args(["modulo", "welcome", "--already-running"]);
 
-    let mut child = command.spawn()?;
-    child.wait()?;
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS, simply waiting for the window process would block the main thread,
+        // making the application appear as "Not Responding" after a few seconds (the
+        // same issue we avoid when waiting for the daemon). Keep a headless event loop
+        // running instead while the window is open.
+        let mut child = command.spawn()?;
+        let result = std::thread::Builder::new()
+            .name("already-running-wait-thread".to_owned())
+            .spawn(move || child.wait())?;
+
+        espanso_mac_utils::start_headless_eventloop();
+
+        let _ = result.join();
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut child = command.spawn()?;
+        child.wait()?;
+        Ok(())
+    }
 }
 
 pub fn configure_auto_start(auto_start: bool) -> Result<()> {
