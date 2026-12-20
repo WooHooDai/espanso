@@ -80,24 +80,113 @@ pub fn register() -> Result<()> {
 
     info!("reloading espanso launchctl entry");
 
-    if let Err(err) = Command::new("launchctl")
-        .args(["unload", "-w", plist_file.to_str().unwrap_or_default()])
-        .output()
-    {
-        warn!("unload command failed: {err}");
+    let service_target = service_target();
+
+    // NOTE: we intentionally avoid the legacy `launchctl unload -w` / `launchctl load -w`
+    // flow here. The `-w` flag persists a "Disabled" override in launchd's database,
+    // so if the unload succeeds but the subsequent load fails for any reason, the job
+    // stays permanently disabled and espanso will never auto-start at login again.
+    // Instead:
+    //  1. unload any previous instance (best-effort, without touching overrides),
+    //  2. explicitly clear any previously persisted "Disabled" override,
+    //  3. (re)load the LaunchAgent from the plist.
+    if let Err(err) = Command::new("launchctl").args(["bootout", &service_target]).output() {
+        warn!("unable to bootout previous launchctl entry: {err}");
     }
 
-    let res = Command::new("launchctl")
-        .args(["load", "-w", plist_file.to_str().unwrap_or_default()])
-        .status();
+    enable_service(&service_target);
 
-    if let Ok(status) = res {
-        if status.success() {
-            return Ok(());
+    let mut loaded = false;
+    let plist_str = plist_file.to_str().unwrap_or_default();
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+
+    // Give launchd a moment to finish tearing down the previous instance, if any.
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+
+        if let Ok(output) = Command::new("launchctl")
+            .args(["bootstrap", &domain, plist_str])
+            .output()
+        {
+            if output.status.success() || is_service_loaded(&service_target) {
+                loaded = true;
+                break;
+            } else {
+                warn!(
+                    "launchctl bootstrap attempt {} failed: {}",
+                    attempt + 1,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
         }
     }
 
-    Err(RegisterError::LaunchCtlLoadFailed.into())
+    if !loaded {
+        // Fallback to the legacy load command (without `-w`, so we never risk
+        // leaving the job disabled again).
+        let res = Command::new("launchctl").args(["load", plist_str]).status();
+        loaded = matches!(res, Ok(status) if status.success());
+    }
+
+    if loaded {
+        Ok(())
+    } else {
+        Err(RegisterError::LaunchCtlLoadFailed.into())
+    }
+}
+
+fn service_target() -> String {
+    format!("gui/{}/com.federicoterzi.espanso", unsafe { libc::getuid() })
+}
+
+fn enable_service(service_target: &str) {
+    if let Err(err) = Command::new("launchctl")
+        .args(["enable", service_target])
+        .output()
+    {
+        warn!("unable to enable launchctl entry: {err}");
+    }
+}
+
+fn is_service_loaded(service_target: &str) -> bool {
+    Command::new("launchctl")
+        .args(["print", service_target])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
+fn is_service_disabled() -> bool {
+    let uid = unsafe { libc::getuid() };
+    let output = match Command::new("launchctl")
+        .args(["print-disabled", &format!("gui/{uid}")])
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return false,
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("\"com.federicoterzi.espanso\"") && line.ends_with("=> disabled")
+    })
+}
+
+/// If the user opted into auto-start and the LaunchAgent is registered, make sure
+/// launchd hasn't disabled it (e.g. toggled off in the "Login Items" settings or
+/// left disabled by a previously failed registration). This is a no-op otherwise.
+pub fn ensure_auto_start_enabled() {
+    if !is_registered() {
+        return;
+    }
+
+    if is_service_disabled() {
+        info!("the espanso LaunchAgent is disabled in launchd, re-enabling it...");
+        enable_service(&service_target());
+    }
 }
 
 #[derive(Error, Debug)]
@@ -116,7 +205,7 @@ pub fn unregister() -> Result<()> {
     let plist_file = agents_dir.join(SERVICE_PLIST_FILE_NAME);
     if plist_file.exists() {
         let _res = Command::new("launchctl")
-            .args(["unload", "-w", plist_file.to_str().unwrap_or_default()])
+            .args(["bootout", &service_target()])
             .output();
 
         std::fs::remove_file(&plist_file)?;

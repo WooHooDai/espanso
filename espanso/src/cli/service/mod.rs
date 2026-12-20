@@ -54,6 +54,11 @@ use linux::*;
 
 mod stop;
 
+#[cfg(target_os = "macos")]
+pub fn ensure_auto_start_enabled() {
+    macos::ensure_auto_start_enabled();
+}
+
 pub fn new() -> CliModule {
     CliModule {
         enable_logs: true,

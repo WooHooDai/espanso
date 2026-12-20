@@ -51,8 +51,25 @@ fn launcher_main(args: CliModuleArgs) -> i32 {
     use espanso_modulo::wizard::{MigrationResult, WizardHandlers, WizardOptions};
     let paths = args.paths.expect("missing paths in launcher main");
 
-    // If espanso is already running, show a warning
+    let preferences =
+        crate::preferences::get_default(&paths.runtime).expect("unable to initialize preferences");
+
+    // Self-heal the auto-start service: if the user opted into auto-start but the
+    // LaunchAgent has been disabled in launchd (e.g. toggled off in the Login Items
+    // settings, or left disabled by a failed registration), the next login would
+    // silently skip espanso. Re-enable it so that auto-start keeps working.
+    #[cfg(target_os = "macos")]
+    if preferences.has_selected_auto_start_option() {
+        crate::cli::service::ensure_auto_start_enabled();
+    }
+
+    // If espanso is already running, try to take over from a possibly stale daemon
+    #[cfg(target_os = "macos")]
+    let lock_file = acquire_daemon_lock(&paths.runtime)
+        .or_else(|| crate::lock::take_over_daemon_lock(&paths.runtime));
+    #[cfg(not(target_os = "macos"))]
     let lock_file = acquire_daemon_lock(&paths.runtime);
+
     if lock_file.is_none() {
         util::show_already_running_warning().expect("unable to show already running warning");
         return LAUNCHER_ALREADY_RUNNING;
@@ -64,9 +81,6 @@ fn launcher_main(args: CliModuleArgs) -> i32 {
         .expect("missing paths overrides in launcher main");
     let icon_paths =
         crate::icon::load_icon_paths(&paths.runtime).expect("unable to load icon paths");
-
-    let preferences =
-        crate::preferences::get_default(&paths.runtime).expect("unable to initialize preferences");
 
     let is_welcome_page_enabled = !preferences.has_completed_wizard();
 
